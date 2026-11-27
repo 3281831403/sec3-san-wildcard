@@ -68,7 +68,7 @@ def normalize_name(name):
         return ""
     if not isinstance(name, str):
         name = str(name)
-    return name.strip()
+    return name.strip().lower().rstrip(".")
 
 
 def check_wildcard(name):
@@ -80,8 +80,12 @@ def check_wildcard(name):
         return issues
     if len(stars) > 1:
         issues.append("wildcard-count")
-    if any(label != WILDCARD for label in labels if WILDCARD in label):
+    if any(label != WILDCARD for label in labels if WILDCARD in label) or any(
+        index != 0 for index in stars
+    ):
         issues.append("wildcard-position")
+    if labels[0] == WILDCARD and len(labels) < 2:
+        issues.append("wildcard-too-broad")
     return issues
 
 
@@ -89,28 +93,20 @@ def match_wildcard(pattern, host):
     """Return whether a wildcard pattern covers a host name."""
     left = normalize_name(pattern)
     right = normalize_name(host)
-    if WILDCARD not in left or not right:
+    if not left or not right:
         return False
 
-    head, _, tail = left.partition(WILDCARD)
-    head = head.rstrip(".")
-    tail = tail.lstrip(".")
-
-    if head:
-        if not right.startswith(head + "."):
-            return False
-        rest = right[len(head) + 1:]
-    else:
-        rest = right
-
-    if not tail:
-        return bool(rest)
-    if not rest.endswith("." + tail):
-        if rest != tail:
-            return False
-        return True
-    middle = rest[: -len(tail) - 1]
-    return bool(middle)
+    pattern_labels = [label for label in left.split(".") if label]
+    host_labels = [label for label in right.split(".") if label]
+    if len(pattern_labels) < 2:
+        return False
+    if pattern_labels[0] != WILDCARD:
+        return False
+    if any(WILDCARD in label for label in pattern_labels[1:]):
+        return False
+    if len(host_labels) != len(pattern_labels):
+        return False
+    return host_labels[1:] == pattern_labels[1:]
 
 
 def match_exact(pattern, host):
@@ -125,17 +121,24 @@ def match_exact(pattern, host):
 def match_name(entries, host):
     """Return whether the supplied entries cover a host name."""
     name = normalize_name(host)
-    if not name or not entries:
+    if not name:
         return False
 
-    entry = entries[0]
-    value = entry.get("value", "") if isinstance(entry, dict) else str(entry)
-    pattern = normalize_name(value)
-    if not pattern:
-        return False
-    if WILDCARD in pattern:
-        return match_wildcard(pattern, name)
-    return match_exact(pattern, name)
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_type = str(entry.get("type", "")).strip().lower()
+        if entry_type != "dns":
+            continue
+        pattern = normalize_name(entry.get("value", ""))
+        if not pattern:
+            continue
+        if WILDCARD in pattern:
+            if match_wildcard(pattern, name):
+                return True
+        elif match_exact(pattern, name):
+            return True
+    return False
 
 
 def validate_entries(entries):
@@ -144,7 +147,13 @@ def validate_entries(entries):
     for entry in entries or []:
         if not isinstance(entry, dict):
             continue
+        entry_type = str(entry.get("type", "")).strip().lower()
         value = normalize_name(entry.get("value", ""))
+        if entry_type not in NAME_TYPES:
+            issues.append("entry-type")
+        if not value:
+            issues.append("empty-entry")
+            continue
         issues.extend(check_wildcard(value))
     return issues
 
@@ -152,14 +161,11 @@ def validate_entries(entries):
 def san_batch(connections):
     """Validate a batch of connections and map each name to its verdict."""
     results = {}
-    verdict = None
     for connection in connections or []:
         if not isinstance(connection, dict):
             continue
         label = connection.get("name") or connection.get("host") or ""
         entries = connection.get("entries") or []
         host = connection.get("host") or ""
-        if verdict is None:
-            verdict = match_name(entries, host)
-        results[str(label)] = verdict
+        results[str(label)] = match_name(entries, host)
     return results
